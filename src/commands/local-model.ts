@@ -20,10 +20,23 @@ const DEFAULT_HOST = '127.0.0.1';
 const DEFAULT_PORT = 11435;
 const STARTUP_TIMEOUT_MS = 180000;
 
+const TRANSFORMERS_PACKAGES = [
+  'torch>=2.3.0',
+  'transformers>=4.53.0',
+  'accelerate>=0.33.0',
+  'huggingface_hub>=0.24.0',
+  'fastapi>=0.115.0',
+  'uvicorn>=0.30.0',
+  'pydantic>=2.8.0',
+  'sentencepiece>=0.2.0',
+];
+
 const VLLM_PACKAGES = [
   'vllm>=0.6.0',
   'huggingface_hub>=0.24.0',
 ];
+
+type RuntimeBackend = 'vllm' | 'transformers';
 
 interface LocalModelState {
   pid: number;
@@ -31,7 +44,7 @@ interface LocalModelState {
   port: number;
   modelId: string;
   modelPath: string;
-  backend: 'vllm' | 'legacy';
+  backend: RuntimeBackend | 'legacy';
   logFile: string;
   startedAt: string;
 }
@@ -43,12 +56,14 @@ interface LocalModelPaths {
   venvDir: string;
   venvPython: string;
   venvPip: string;
+  serverScript: string;
   stateFile: string;
   logFile: string;
 }
 
 interface DeployOptions {
   modelId?: string;
+  backend?: string;
   host: string;
   port: string;
   python?: string;
@@ -681,16 +696,17 @@ function getLocalModelPaths(modelId = DEFAULT_MODEL_ID): LocalModelPaths {
   const rootDir = join(getMinaraDir(), 'local-model');
   const modelsDir = join(rootDir, 'models');
   const modelDir = join(modelsDir, modelDirName(modelId));
-  const venvDir = join(rootDir, 'vllm-venv');
+  const venvDir = join(rootDir, 'runtime-venv');
   const venvPython = platform() === 'win32'
     ? join(venvDir, 'Scripts', 'python.exe')
     : join(venvDir, 'bin', 'python');
   const venvPip = platform() === 'win32'
     ? join(venvDir, 'Scripts', 'pip.exe')
     : join(venvDir, 'bin', 'pip');
+  const serverScript = join(rootDir, 'dmind_local_server.py');
   const stateFile = join(rootDir, 'state.json');
   const logFile = join(rootDir, 'server.log');
-  return { rootDir, modelsDir, modelDir, venvDir, venvPython, venvPip, stateFile, logFile };
+  return { rootDir, modelsDir, modelDir, venvDir, venvPython, venvPip, serverScript, stateFile, logFile };
 }
 
 function ensureDir(path: string): void {
@@ -814,10 +830,27 @@ async function waitForHealth(host: string, port: number, timeoutMs: number): Pro
   return false;
 }
 
-async function installDependencies(paths: LocalModelPaths): Promise<void> {
-  info('Installing vLLM runtime dependencies (this may take a while on first run)…');
+function resolveRuntimeBackend(profile: ModelProfile, explicit?: string): RuntimeBackend {
+  const option = (explicit ?? '').trim().toLowerCase();
+  if (option) {
+    if (option === 'vllm') return 'vllm';
+    if (option === 'transformers' || option === 'functiongemma') return 'transformers';
+    throw new Error(`Unsupported backend: ${explicit}. Use "transformers" or "vllm".`);
+  }
+
+  // FunctionGemma-family models are best served by the official transformers flow.
+  if (profile.baseModel.toLowerCase().includes('functiongemma')) {
+    return 'transformers';
+  }
+  return 'vllm';
+}
+
+async function installDependencies(paths: LocalModelPaths, backend: RuntimeBackend): Promise<void> {
+  const packages = backend === 'vllm' ? VLLM_PACKAGES : TRANSFORMERS_PACKAGES;
+  const label = backend === 'vllm' ? 'vLLM' : 'transformers';
+  info(`Installing ${label} runtime dependencies (this may take a while on first run)…`);
   await runCommand(paths.venvPip, ['install', '--upgrade', 'pip'], 'pip upgrade');
-  await runCommand(paths.venvPip, ['install', '--upgrade', ...VLLM_PACKAGES], 'vLLM dependency install');
+  await runCommand(paths.venvPip, ['install', '--upgrade', ...packages], `${label} dependency install`);
 }
 
 async function ensureDownloadDependencies(paths: LocalModelPaths): Promise<void> {
@@ -903,6 +936,22 @@ async function downloadModel(paths: LocalModelPaths, profile: ModelProfile, forc
   }
 }
 
+function writeServerScript(paths: LocalModelPaths): void {
+  writeFileSync(paths.serverScript, LOCAL_SERVER_SCRIPT, { encoding: 'utf-8', mode: 0o755 });
+}
+
+function transformersServerArgs(serverScript: string, modelPath: string, host: string, port: number): string[] {
+  return [
+    serverScript,
+    '--model-path',
+    modelPath,
+    '--host',
+    host,
+    '--port',
+    String(port),
+  ];
+}
+
 function vllmServerArgs(modelPath: string, host: string, port: number, servedModelName: string): string[] {
   return [
     '-m',
@@ -919,14 +968,30 @@ function vllmServerArgs(modelPath: string, host: string, port: number, servedMod
   ];
 }
 
+function serverLaunchArgs(
+  paths: LocalModelPaths,
+  backend: RuntimeBackend,
+  modelPath: string,
+  host: string,
+  port: number,
+  servedModelName: string,
+): string[] {
+  if (backend === 'transformers') {
+    return transformersServerArgs(paths.serverScript, modelPath, host, port);
+  }
+  return vllmServerArgs(modelPath, host, port, servedModelName);
+}
+
 async function runForegroundServer(
+  paths: LocalModelPaths,
   pythonPath: string,
+  backend: RuntimeBackend,
   modelPath: string,
   host: string,
   port: number,
   servedModelName: string,
 ): Promise<void> {
-  const args = vllmServerArgs(modelPath, host, port, servedModelName);
+  const args = serverLaunchArgs(paths, backend, modelPath, host, port, servedModelName);
   await new Promise<void>((resolve, reject) => {
     const child = spawn(pythonPath, args, {
       stdio: 'inherit',
@@ -950,11 +1015,12 @@ async function runForegroundServer(
 async function startDetachedServer(
   paths: LocalModelPaths,
   profile: ModelProfile,
+  backend: RuntimeBackend,
   host: string,
   port: number,
 ): Promise<LocalModelState> {
   const modelPath = getModelBaseDir(paths, profile);
-  const args = vllmServerArgs(modelPath, host, port, profile.hfId);
+  const args = serverLaunchArgs(paths, backend, modelPath, host, port, profile.hfId);
   const logFd = openSync(paths.logFile, 'a');
   try {
     const child = spawn(paths.venvPython, args, {
@@ -984,7 +1050,7 @@ async function startDetachedServer(
       port,
       modelId: profile.hfId,
       modelPath,
-      backend: 'vllm',
+      backend,
       logFile: paths.logFile,
       startedAt: new Date().toISOString(),
     };
@@ -999,9 +1065,10 @@ export const localModelCommand = new Command('local-model')
 
 localModelCommand
   .command('deploy')
-  .description('Pull selected model and deploy with vLLM OpenAI-compatible server')
+  .description('Pull selected model and deploy local inference server (auto backend: FunctionGemma/transformers or vLLM)')
   .argument('[model]', 'Model name or Hugging Face model ID (e.g. DMind-3-nano)')
   .option('--model-id <id>', 'Hugging Face model ID (overrides [model])')
+  .option('--backend <backend>', 'Runtime backend: transformers | vllm (default: auto)')
   .option('--host <host>', 'Host for local server', DEFAULT_HOST)
   .option('--port <port>', 'Port for local server', String(DEFAULT_PORT))
   .option('--python <path>', 'Python executable path (default: python3)')
@@ -1010,6 +1077,7 @@ localModelCommand
   .option('--force-download', 'Force re-download of model snapshot')
   .action(wrapAction(async (modelInput: string | undefined, opts: DeployOptions) => {
     const profile = resolveModelProfile(modelInput, opts.modelId);
+    const backend = resolveRuntimeBackend(profile, opts.backend);
     const modelId = profile.hfId;
     const host = opts.host ?? DEFAULT_HOST;
     const port = parsePort(opts.port ?? String(DEFAULT_PORT));
@@ -1030,7 +1098,9 @@ localModelCommand
         }
       } else {
         success(`Local model server is already running at http://${existing.host}:${existing.port}`);
+        const existingBackend = existing.backend ?? 'legacy';
         console.log(`  PID: ${chalk.dim(String(existing.pid))}`);
+        console.log(`  Backend: ${chalk.dim(existingBackend)}`);
         console.log(`  Model: ${chalk.dim(existing.modelId)}`);
         console.log(`  Log: ${chalk.dim(existing.logFile)}`);
         console.log(`  Endpoint: ${chalk.cyan(`http://${existing.host}:${existing.port}/v1/chat/completions`)}`);
@@ -1042,13 +1112,13 @@ localModelCommand
     info(`Using Python executable: ${chalk.cyan(python)}`);
 
     if (!existsSync(paths.venvPython)) {
-      info('Creating dedicated vLLM virtual environment…');
+      info('Creating dedicated runtime virtual environment…');
       await runCommand(python, ['-m', 'venv', paths.venvDir], 'venv creation');
     } else {
       info(`Using existing virtual environment: ${chalk.dim(paths.venvDir)}`);
     }
 
-    await installDependencies(paths);
+    await installDependencies(paths, backend);
 
     const missingFiles = getMissingModelFiles(paths, profile);
     if (missingFiles.length === 0 && !forceDownload) {
@@ -1068,27 +1138,36 @@ localModelCommand
     }
 
     const modelPath = getModelBaseDir(paths, profile);
+    if (backend === 'transformers') {
+      writeServerScript(paths);
+    }
 
     if (opts.foreground) {
       clearState(paths.stateFile);
-      info(`Starting vLLM server in foreground at http://${host}:${port} …`);
+      const runtimeLabel = backend === 'vllm' ? 'vLLM' : 'transformers';
+      info(`Starting ${runtimeLabel} server in foreground at http://${host}:${port} …`);
       info('Press Ctrl+C to stop.');
-      await runForegroundServer(paths.venvPython, modelPath, host, port, profile.hfId);
+      await runForegroundServer(paths, paths.venvPython, backend, modelPath, host, port, profile.hfId);
       return;
     }
 
-    const state = await startDetachedServer(paths, profile, host, port);
+    const state = await startDetachedServer(paths, profile, backend, host, port);
     writeState(paths.stateFile, state);
 
-    success(`Local model deployed with vLLM and running at http://${host}:${port}`);
-    console.log(`  Backend: ${chalk.dim('vLLM')}`);
+    const runtimeLabel = backend === 'vllm' ? 'vLLM' : 'transformers';
+    success(`Local model deployed with ${runtimeLabel} and running at http://${host}:${port}`);
+    console.log(`  Backend: ${chalk.dim(runtimeLabel)}`);
     console.log(`  Model: ${chalk.dim(profile.name)}`);
     console.log(`  Model ID: ${chalk.dim(modelId)}`);
     console.log(`  Model Path: ${chalk.dim(modelPath)}`);
     console.log(`  Base Model: ${chalk.dim(profile.baseModel)}`);
     console.log(`  Health: ${chalk.cyan(`http://${host}:${port}/health`)}`);
     console.log(`  OpenAI API: ${chalk.cyan(`http://${host}:${port}/v1/chat/completions`)}`);
-    console.log(`  Models API: ${chalk.cyan(`http://${host}:${port}/v1/models`)}`);
+    if (backend === 'transformers') {
+      console.log(`  Raw function API: ${chalk.cyan(`http://${host}:${port}/v1/function-call`)}`);
+    } else {
+      console.log(`  Models API: ${chalk.cyan(`http://${host}:${port}/v1/models`)}`);
+    }
     console.log(`  Log file: ${chalk.dim(paths.logFile)}`);
   }));
 
@@ -1111,7 +1190,7 @@ localModelCommand
     info(`Using Python executable: ${chalk.cyan(python)}`);
 
     if (!existsSync(paths.venvPython)) {
-      info('Creating dedicated vLLM virtual environment…');
+      info('Creating dedicated runtime virtual environment…');
       await runCommand(python, ['-m', 'venv', paths.venvDir], 'venv creation');
     } else {
       info(`Using existing virtual environment: ${chalk.dim(paths.venvDir)}`);
@@ -1150,7 +1229,7 @@ localModelCommand
     const state = readState(paths.stateFile);
     if (!state) {
       info('No local model deployment found.');
-      console.log(chalk.dim('Run `minara model deploy DMind-3-nano` to pull and deploy with vLLM.'));
+      console.log(chalk.dim('Run `minara model deploy DMind-3-nano` to pull and deploy (auto backend).'));
       return;
     }
 

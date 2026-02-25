@@ -19,7 +19,7 @@
 ## Features
 
 - **AI Chat** — Crypto-native AI for on-chain analysis, market research, and DeFi due diligence. Interactive REPL & single-shot queries with `fast` / `quality` / `thinking` modes
-- **Local Model Deployment** — One command to pull and deploy DMind models locally with a default vLLM OpenAI-compatible server
+- **Local Model Deployment** — One command pull+deploy with backend auto-selection (`DMind-3-nano` uses FunctionGemma/transformers; larger DMind-3 models use vLLM)
 - **Wallet & Balance** — Unified balance view, spot holdings with PnL, perps account overview, deposits, withdrawals, and credit card on-ramp via MoonPay
 - **Chain-Abstracted Trading** — Cross-chain swaps with automatic chain detection, perpetual futures, and limit orders. Accepts `$TICKER`, token name, or contract address
 - **AI Autopilot & Analysis** — Fully managed AI trading strategies for perps, plus on-demand long/short analysis with one-click quick order
@@ -218,12 +218,12 @@ Minara: Bitcoin is currently trading at $95,432...
   exit        Quit the chat
 ```
 
-### Local Model (vLLM Default)
+### Local Model (Auto Backend)
 
 | Command                 | Description                                                                 |
 | ----------------------- | --------------------------------------------------------------------------- |
 | `minara model pull <model>` | One-command pull for `DMind-3-nano`, `DMind-3-mini`, or `DMind-3`       |
-| `minara model deploy [model]`   | Pull model and deploy local vLLM server in one command |
+| `minara model deploy [model]`   | Pull model and deploy local server in one command (backend auto-selected) |
 | `minara model status`   | Check local model process status                                            |
 | `minara model stop`     | Stop local model server                                                     |
 
@@ -242,7 +242,9 @@ minara model status                       # Check PID, model, health
 minara model stop                         # Stop local server
 ```
 
-> First deploy creates a dedicated vLLM virtual environment at `~/.minara/local-model/vllm-venv`, installs runtime dependencies, downloads model snapshots, then starts the server.
+> First deploy creates a dedicated runtime virtual environment at `~/.minara/local-model/runtime-venv`, installs backend dependencies, downloads model snapshots, then starts the server.
+>
+> Backend policy: `DMind-3-nano` defaults to FunctionGemma-style `transformers` runtime; `DMind-3-mini` / `DMind-3` default to `vLLM`.
 >
 > `DMind-3-nano` is ~600MB, while `DMind-3-mini` and `DMind-3` are much larger. Downloads support resume and automatic retries.
 
@@ -250,10 +252,13 @@ After deployment:
 
 ```bash
 curl http://127.0.0.1:11435/health
-curl http://127.0.0.1:11435/v1/models
 curl http://127.0.0.1:11435/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{"model":"DMindAI/DMind-3-nano","messages":[{"role":"user","content":"Search for SOL on Solana"}]}'
+# DMind-3-nano transformers runtime also exposes:
+curl http://127.0.0.1:11435/v1/function-call \
+  -H "Content-Type: application/json" \
+  -d '{"user_input":"Search for SOL on Solana"}'
 ```
 
 ### Market Discovery
